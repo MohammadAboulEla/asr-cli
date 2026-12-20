@@ -1,0 +1,474 @@
+from __future__ import annotations
+
+import json
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Optional
+
+import typer
+from rich.console import Console
+from rich.live import Live
+from rich.panel import Panel
+from rich.table import Table
+
+from .audio import DEFAULT_SAMPLE_RATE, list_input_devices, record_until_enter
+from .registry import ModelRegistry, get_cached_hf_repos
+from .streaming import LiveSession
+
+# Ensure UTF-8 output on Windows consoles for Arabic text.
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8")
+
+app = typer.Typer(
+    name="asr",
+    help="Pluggable local ASR CLI and OpenAI-compatible server.",
+    no_args_is_help=True,
+)
+console = Console()
+
+
+@app.command()
+def info() -> None:
+    """Show Python, PyTorch, CUDA GPU, and default microphone info."""
+    import sounddevice as sd
+    import torch
+
+    table = Table(title="Environment Info")
+    table.add_column("Item", style="cyan")
+    table.add_column("Value")
+
+    table.add_row("Python", sys.version.split()[0])
+    table.add_row("PyTorch", torch.__version__)
+    cuda_ok = torch.cuda.is_available()
+    table.add_row("CUDA available", "Yes" if cuda_ok else "No")
+    if cuda_ok:
+        props = torch.cuda.get_device_properties(0)
+        vram_gb = props.total_memory / (1024**3)
+        table.add_row("GPU", f"{props.name} ({vram_gb:.1f} GB VRAM)")
+    try:
+        dev = sd.query_devices(kind="input")
+        table.add_row("Default Mic", str(dev["name"]))
+    except Exception as exc:
+        table.add_row("Default Mic", f"Unavailable ({exc})")
+
+    console.print(table)
+
+
+@app.command()
+def mics() -> None:
+    """List available microphone input devices and their indices."""
+    table = Table(title="Audio Input Devices")
+    table.add_column("Index", style="cyan")
+    table.add_column("Default")
+    table.add_column("Name")
+    for idx, name, is_default in list_input_devices():
+        table.add_row(str(idx), "*" if is_default else "", name)
+    console.print(table)
+
+
+@app.command()
+def models() -> None:
+    """List configured models from models.json and local cache status."""
+    reg = ModelRegistry()
+    cached = get_cached_hf_repos()
+
+    table = Table(title=f"Configured Models ({reg.models_path.name})")
+    table.add_column("Name", style="cyan")
+    table.add_column("Backend")
+    table.add_column("Model ID")
+    table.add_column("Cached")
+    table.add_column("Description")
+
+    for spec in reg.specs.values():
+        label = f"* {spec.name}" if spec.name == reg.default_model else spec.name
+        is_cached = "Yes" if spec.model_id in cached else "No"
+        table.add_row(label, spec.backend, spec.model_id, is_cached, spec.description)
+
+    console.print(table)
+
+
+@app.command()
+def use(
+    model: str = typer.Argument(..., help="Model alias from models.json to set as default"),
+) -> None:
+    """Set the default model in models.json."""
+    reg = ModelRegistry()
+    try:
+        spec = reg.set_default(model)
+    except KeyError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    console.print(f"[green]Default model set to[/green] [bold]{spec.name}[/bold] ({spec.model_id})")
+
+
+@app.command()
+def add(
+    alias: str = typer.Argument(..., help="Short alias name (e.g. whisper-ar)"),
+    model_id: str = typer.Argument(..., help="Hugging Face repo ID or faster-whisper model name"),
+    backend: Optional[str] = typer.Option(None, "-b", "--backend", help="Backend: cohere, hf, faster-whisper (auto-detected if omitted)"),
+    language: str = typer.Option("ar", "-l", "--language", help="Default language code"),
+    mode: str = typer.Option("clean", "--mode", help="Transcript mode for Cohere models: clean or verbatim"),
+    desc: str = typer.Option("", "--desc", help="Short description"),
+) -> None:
+    """Add or update a model entry in models.json."""
+    reg = ModelRegistry()
+    try:
+        spec = reg.add_model(
+            name=alias,
+            model_id=model_id,
+            backend=backend,
+            language=language,
+            transcript_mode=mode,
+            description=desc,
+        )
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    console.print(
+        f"[green]Saved model[/green] [bold]{spec.name}[/bold] -> {spec.model_id} (backend={spec.backend})"
+    )
+
+
+@app.command()
+def remove(
+    alias: str = typer.Argument(..., help="Model alias to remove from models.json"),
+) -> None:
+    """Remove a model entry from models.json."""
+    reg = ModelRegistry()
+    try:
+        spec = reg.remove_model(alias)
+    except KeyError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    console.print(f"[green]Removed model[/green] [bold]{spec.name}[/bold]")
+    if reg.default_model:
+        console.print(f"[dim]Current default: {reg.default_model}[/dim]")
+
+
+@app.command()
+def pull(
+    model: Optional[str] = typer.Argument(None, help="Model alias or HF repo ID (defaults to default model)"),
+) -> None:
+    """Download/cache model weights locally without starting recording."""
+    reg = ModelRegistry()
+    try:
+        spec = reg.resolve_spec(model)
+    except KeyError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    console.print(f"[dim]Pulling {spec.name} ({spec.model_id})...[/dim]")
+    if spec.backend == "faster-whisper":
+        reg.get_backend(spec.name)
+        reg.unload_active()
+        console.print(f"[green]Cached[/green] {spec.name} ({spec.model_id})")
+        return
+
+    from huggingface_hub import snapshot_download
+
+    local_dir = snapshot_download(repo_id=spec.model_id)
+    console.print(f"[green]Cached[/green] {spec.name} at [dim]{local_dir}[/dim]")
+
+
+@app.command()
+def transcribe(
+    audio_path: Path = typer.Argument(..., exists=True, dir_okay=False, help="Audio file path"),
+    model: Optional[str] = typer.Option(None, "-m", "--model", help="Model alias or HF repo ID"),
+    language: Optional[str] = typer.Option(None, "-l", "--language", help="Language code (e.g. ar, en, auto)"),
+    mode: Optional[str] = typer.Option(None, "--mode", help="Transcript mode: clean or verbatim"),
+    as_json: bool = typer.Option(False, "--json", help="Print JSON output"),
+) -> None:
+    """Transcribe an audio file using the selected model."""
+    reg = ModelRegistry()
+    console.print(f"[dim]Loading {model or reg.default_model}...[/dim]")
+    backend = reg.get_backend(model)
+    with console.status(f"Transcribing with {backend.spec.name}..."):
+        res = backend.transcribe(audio_path, language=language, transcript_mode=mode)
+
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "text": res.text,
+                    "model": res.model,
+                    "language": res.language,
+                    "duration_sec": round(res.duration_sec, 3),
+                    "elapsed_sec": round(res.elapsed_sec, 3),
+                    "rtf": round(res.rtf, 3),
+                    "device": res.device,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+
+    console.print(res.text)
+    console.print(
+        f"[dim]{res.model} | {res.device} | audio {res.duration_sec:.2f}s | "
+        f"elapsed {res.elapsed_sec:.2f}s | RTF {res.rtf:.2f}x[/dim]"
+    )
+
+
+@app.command()
+def record(
+    model: Optional[str] = typer.Option(None, "-m", "--model", help="Model alias or HF repo ID"),
+    language: Optional[str] = typer.Option(None, "-l", "--language", help="Language code (e.g. ar, en, auto)"),
+    mode: Optional[str] = typer.Option(None, "--mode", help="Transcript mode: clean or verbatim"),
+    save_wav: Optional[Path] = typer.Option(None, "-o", "--save-wav", help="Optional path to keep the WAV file"),
+    device: Optional[int] = typer.Option(None, "-d", "--device", help="Input mic index (see: asr mics)"),
+) -> None:
+    """Record from microphone until Enter, then transcribe."""
+    reg = ModelRegistry()
+    console.print(f"[dim]Loading {model or reg.default_model}...[/dim]")
+    backend = reg.get_backend(model)
+
+    console.print("[bold green]Recording...[/bold green] Speak now and press [bold]Enter[/bold] to stop.")
+    wav_path, action = record_until_enter(output_path=save_wav, device=device)
+    if action != "save" or wav_path is None:
+        console.print("[dim]Cancelled.[/dim]")
+        return
+    try:
+        with console.status(f"Transcribing with {backend.spec.name}..."):
+            res = backend.transcribe(wav_path, language=language, transcript_mode=mode)
+        console.print("\n" + res.text)
+        console.print(
+            f"[dim]{res.model} | {res.device} | audio {res.duration_sec:.2f}s | "
+            f"elapsed {res.elapsed_sec:.2f}s | RTF {res.rtf:.2f}x[/dim]"
+        )
+        if save_wav:
+            console.print(f"[dim]Saved audio to {save_wav}[/dim]")
+    finally:
+        if save_wav is None and wav_path.exists():
+            wav_path.unlink(missing_ok=True)
+
+
+@app.command()
+def dictate(
+    model: Optional[str] = typer.Option(None, "-m", "--model", help="Model alias or HF repo ID"),
+    language: Optional[str] = typer.Option(None, "-l", "--language", help="Language code (e.g. ar, en, auto)"),
+    mode: Optional[str] = typer.Option(None, "--mode", help="Transcript mode: clean or verbatim"),
+    output_md: Optional[Path] = typer.Option(None, "-o", "--output", help="Write paragraphs to a Markdown file (overwrites by default)"),
+    append: bool = typer.Option(False, "-a", "--append", help="Append to output file instead of overwriting"),
+    device: Optional[int] = typer.Option(None, "-d", "--device", help="Input mic index (see: asr mics)"),
+    live: bool = typer.Option(False, "--live", help="Show live rolling transcription while speaking"),
+    interval: float = typer.Option(1.5, "--interval", help="Seconds between live preview updates (with --live)"),
+) -> None:
+    """Paragraph-by-paragraph dictation: press Enter after each paragraph, or 'q' + Enter / Ctrl+C to finish."""
+    reg = ModelRegistry()
+    console.print(f"[dim]Loading {model or reg.default_model}...[/dim]")
+    backend = reg.get_backend(model)
+
+    mode_label = f"live every {interval}s" if live else "press-Enter"
+    console.print(
+        f"[bold green]Dictation ready[/bold green] ({backend.spec.name}, {mode_label}). "
+        "[bold]Enter[/bold] = save paragraph | [bold]r + Enter[/bold] = redo previous | "
+        "[bold]q + Enter[/bold] / [bold]Ctrl+C[/bold] = quit."
+    )
+    paragraph_num = 1
+    written_bytes: list[int] = []
+
+    if output_md and not append:
+        output_md.parent.mkdir(parents=True, exist_ok=True)
+        output_md.write_text("", encoding="utf-8")
+
+    def append_paragraph(text: str) -> None:
+        if not output_md:
+            return
+        chunk = (text + "\n\n").encode("utf-8")
+        with output_md.open("ab") as fh:
+            fh.write(chunk)
+        written_bytes.append(len(chunk))
+
+    def undo_last_paragraph() -> None:
+        nonlocal paragraph_num
+        if paragraph_num <= 1:
+            console.print("[yellow]Restarting Paragraph 1...[/yellow]")
+            return
+        paragraph_num -= 1
+        if output_md and written_bytes:
+            n_bytes = written_bytes.pop()
+            if output_md.exists():
+                size = output_md.stat().st_size
+                with output_md.open("r+b") as fh:
+                    fh.truncate(max(0, size - n_bytes))
+        console.print(f"[yellow]Removed Paragraph {paragraph_num}. Re-recording it now...[/yellow]")
+
+    if not live:
+        while True:
+            hint = "Enter = transcribe, r = redo last, q = quit" if paragraph_num > 1 else "Enter = transcribe, r = restart, q = quit"
+            console.print(f"\n[bold cyan][Paragraph {paragraph_num}][/bold cyan] Recording... ({hint})")
+            wav_path, action = record_until_enter(device=device)
+            if action == "quit":
+                console.print("[dim]Dictation stopped.[/dim]")
+                break
+            if action == "redo":
+                undo_last_paragraph()
+                continue
+            if wav_path is None:
+                continue
+            try:
+                with console.status("Transcribing..."):
+                    res = backend.transcribe(wav_path, language=language, transcript_mode=mode)
+                if res.text:
+                    console.print(res.text)
+                    console.print(
+                        f"[dim](audio {res.duration_sec:.1f}s -> {res.elapsed_sec:.2f}s)[/dim]"
+                    )
+                    append_paragraph(res.text)
+                    paragraph_num += 1
+                else:
+                    console.print("[dim](empty transcript, skipped)[/dim]")
+            finally:
+                wav_path.unlink(missing_ok=True)
+        return
+
+    # Live rolling-buffer mode (shares LiveSession with WS /v1/audio/stream)
+    import sounddevice as sd
+
+    session = LiveSession(backend=backend, language=language, transcript_mode=mode)
+    step = max(0.5, interval)
+
+    while True:
+        stop_event = threading.Event()
+        cmd_state = {"action": "save"}
+
+        def wait_enter(ev: threading.Event = stop_event, st: dict[str, str] = cmd_state) -> None:
+            try:
+                cmd = input().strip().lower()
+                if cmd in {"q", "quit", "exit"}:
+                    st["action"] = "quit"
+                elif cmd in {"r", "redo", "retry"}:
+                    st["action"] = "redo"
+            except EOFError:
+                st["action"] = "quit"
+            ev.set()
+
+        def audio_cb(indata, _frames, _time_info, _status) -> None:
+            session.push_float32(indata.copy())
+
+        waiter = threading.Thread(target=wait_enter, daemon=True)
+        waiter.start()
+
+        hint = "Enter = save, r = redo last, q = quit" if paragraph_num > 1 else "Enter = save, r = restart, q = quit"
+        try:
+            with (
+                sd.InputStream(
+                    samplerate=DEFAULT_SAMPLE_RATE,
+                    channels=1,
+                    dtype="float32",
+                    device=device,
+                    callback=audio_cb,
+                ),
+                Live(
+                    Panel("[dim]Listening...[/dim]", title=f"Paragraph {paragraph_num} ({hint})"),
+                    console=console,
+                    refresh_per_second=4,
+                    transient=True,
+                ) as live_view,
+            ):
+                last_poll = time.monotonic()
+                while not stop_event.is_set():
+                    now = time.monotonic()
+                    if now - last_poll >= step:
+                        last_poll = now
+                        text, changed = session.poll_partial()
+                        if changed and text:
+                            live_view.update(
+                                Panel(text, title=f"Paragraph {paragraph_num} ({hint})")
+                            )
+                    time.sleep(0.05)
+        except KeyboardInterrupt:
+            session.reset()
+            console.print("\n[dim]Dictation stopped.[/dim]")
+            break
+
+        if cmd_state["action"] == "quit":
+            session.reset()
+            console.print("[dim]Dictation stopped.[/dim]")
+            break
+        if cmd_state["action"] == "redo":
+            session.reset()
+            undo_last_paragraph()
+            continue
+
+        final_text, dur, elapsed = session.commit()
+        if final_text:
+            console.print(f"\n[bold cyan][Paragraph {paragraph_num}][/bold cyan]")
+            console.print(final_text)
+            console.print(f"[dim](finalized in {elapsed:.2f}s)[/dim]")
+            append_paragraph(final_text)
+            paragraph_num += 1
+        else:
+            console.print("[dim](empty transcript, skipped)[/dim]")
+
+
+@app.command()
+def bench(
+    audio_path: Path = typer.Argument(..., exists=True, dir_okay=False, help="Audio file to benchmark"),
+    model_list: str = typer.Option(..., "-m", "--models", help="Comma-separated model aliases/IDs"),
+    language: Optional[str] = typer.Option(None, "-l", "--language", help="Language code"),
+) -> None:
+    """Run the same audio file across multiple models and compare speed & output."""
+    reg = ModelRegistry()
+    names = [m.strip() for m in model_list.split(",") if m.strip()]
+
+    table = Table(title=f"Benchmark: {audio_path.name}")
+    table.add_column("Model", style="cyan")
+    table.add_column("Elapsed")
+    table.add_column("RTF")
+    table.add_column("Transcript")
+
+    for name in names:
+        console.print(f"[dim]Running {name}...[/dim]")
+        backend = reg.get_backend(name)
+        res = backend.transcribe(audio_path, language=language)
+        table.add_row(res.model, f"{res.elapsed_sec:.2f}s", f"{res.rtf:.2f}x", res.text)
+
+    reg.unload_active()
+    console.print(table)
+
+
+@app.command()
+def serve(
+    host: str = typer.Option("127.0.0.1", "--host", help="Bind host"),
+    port: int = typer.Option(8787, "--port", help="Bind port"),
+    preload: Optional[str] = typer.Option(None, "--preload", help="Preload a model before serving"),
+    idle_unload: float = typer.Option(
+        0.0,
+        "--idle-unload",
+        help="Unload model from VRAM after N idle minutes (0 = keep loaded)",
+    ),
+) -> None:
+    """Start the OpenAI-compatible HTTP/WebSocket server."""
+    import uvicorn
+
+    from .server import create_app
+
+    reg = ModelRegistry()
+    if preload:
+        console.print(f"[dim]Preloading {preload}...[/dim]")
+        reg.get_backend(preload)
+
+    server_ref: list[uvicorn.Server] = []
+
+    def request_shutdown() -> None:
+        if server_ref:
+            server_ref[0].should_exit = True
+
+    api = create_app(
+        reg,
+        idle_unload_minutes=idle_unload,
+        on_shutdown=request_shutdown,
+    )
+    config = uvicorn.Config(api, host=host, port=port)
+    server = uvicorn.Server(config)
+    server_ref.append(server)
+
+    idle_note = f" (idle unload: {idle_unload:g}m)" if idle_unload > 0 else ""
+    console.print(f"[bold green]ASR server listening on http://{host}:{port}{idle_note}[/bold green]")
+    server.run()

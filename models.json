@@ -1,0 +1,32 @@
+{
+  "default": "cohere-nano",
+  "models": {
+    "cohere-nano": {
+      "backend": "cohere",
+      "model_id": "CohereLabs/cohere-transcribe-2.0-nano",
+      "language": "ar",
+      "transcript_mode": "clean",
+      "description": "Cohere Transcribe 2 Nano (450M) - fast, lightweight, supports Arabic & dialects"
+    },
+    "cohere-arabic": {
+      "backend": "cohere",
+      "model_id": "CohereLabs/cohere-transcribe-arabic-07-2026",
+      "language": "ar",
+      "transcript_mode": "clean",
+      "description": "Cohere Transcribe Arabic (2B) - high accuracy Arabic, dialects & code-switching"
+    },
+    "cohere-2": {
+      "backend": "cohere",
+      "model_id": "CohereLabs/cohere-transcribe-2.0",
+      "language": "ar",
+      "transcript_mode": "clean",
+      "description": "Cohere Transcribe 2.0 (2B) - multilingual 14 languages including Arabic"
+    },
+    "whisper-turbo": {
+      "backend": "faster-whisper",
+      "model_id": "large-v3-turbo",
+      "language": "ar",
+      "description": "Whisper large-v3-turbo via faster-whisper (install with: uv sync --extra whisper)"
+    }
+  }
+}
