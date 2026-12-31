@@ -40,9 +40,3 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/asr_cli"]
-
-# Local wheelhouse override (avoids re-downloading 2GB+ CUDA torch wheels).
-# Remove or switch to PyTorch CUDA index if publishing to another machine.
-[tool.uv.sources]
-torch = { path = "D:/programing/Python/wheelhouse/torch-2.10.0+cu130-cp312/torch-2.10.0+cu130-cp312-cp312-win_amd64.whl" }
-torchaudio = { path = "D:/programing/Python/wheelhouse/torch-2.10.0+cu130-cp312/torchaudio-2.10.0+cu130-cp312-cp312-win_amd64.whl" }

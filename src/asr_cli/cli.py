@@ -472,3 +472,114 @@ def serve(
     idle_note = f" (idle unload: {idle_unload:g}m)" if idle_unload > 0 else ""
     console.print(f"[bold green]ASR server listening on http://{host}:{port}{idle_note}[/bold green]")
     server.run()
+
+
+@app.command("help")
+def help_cmd(
+    verbose: bool = typer.Option(
+        False,
+        "-v",
+        "--verbose",
+        help="Show all commands, options, and examples",
+    ),
+) -> None:
+    """Show basic commands and examples (use -v for full reference)."""
+    if not verbose:
+        table = Table(title="asr-cli Quick Reference")
+        table.add_column("Command", style="cyan", no_wrap=True)
+        table.add_column("Description")
+
+        basic_rows = [
+            ("asr info", "Check Python, PyTorch, CUDA GPU, and default mic"),
+            ("asr models", "List configured models and cache status"),
+            ("asr record", "Record from mic (Enter to stop) and transcribe"),
+            ("asr dictate -o output/draft.md", "Paragraph-by-paragraph dictation to Markdown"),
+            ("asr dictate --live -o output/draft.md", "Live streaming dictation while speaking"),
+            ("asr transcribe sample.wav", "Transcribe an audio file with default model"),
+            ("asr transcribe sample.wav -m tinyasr", "Transcribe using a specific model (e.g. tinyasr)"),
+            ("asr use <model>", "Set the default model in models.json"),
+            ("asr serve --preload cohere-nano", "Start OpenAI-compatible HTTP/WebSocket server"),
+        ]
+        for cmd, desc in basic_rows:
+            table.add_row(cmd, desc)
+
+        console.print(table)
+        console.print('[dim]Run "asr help -v" for all commands, flags, and server endpoints.[/dim]')
+        return
+
+    sections = [
+        (
+            "Recording & Dictation",
+            [
+                (
+                    "asr record [-m MODEL] [-l LANG] [--mode clean|verbatim] [-o WAV] [-d IDX]",
+                    "Record from mic until Enter, then transcribe. Example: asr record -m tinyasr -o clip.wav",
+                ),
+                (
+                    "asr dictate [-o FILE] [-a] [--live] [--interval SEC] [-m MODEL] [-l LANG] [--mode MODE] [-d IDX]",
+                    "Paragraph dictation (overwrites -o unless -a/--append). Keys: Enter=save, r=redo last, q=quit. Example: asr dictate --live --interval 1.5 -o output/draft.md",
+                ),
+            ],
+        ),
+        (
+            "Transcription & Benchmarking",
+            [
+                (
+                    "asr transcribe FILE [-m MODEL] [-l LANG] [--mode MODE] [--json]",
+                    "Transcribe an audio file. Example: asr transcribe test.wav -m tinyasr --json",
+                ),
+                (
+                    "asr bench FILE -m M1,M2,... [-l LANG]",
+                    "Compare speed (RTF) and output across models. Example: asr bench test.wav -m tinyasr,cohere-nano",
+                ),
+            ],
+        ),
+        (
+            "Model Management",
+            [
+                ("asr models", "List models in models.json and local HF cache status"),
+                ("asr use MODEL", "Switch default model in models.json. Example: asr use cohere-arabic"),
+                ("asr pull [MODEL]", "Pre-download weights without recording. Example: asr pull tinyasr"),
+                (
+                    "asr add ALIAS MODEL_ID [-b cohere|hf|faster-whisper|tinyasr] [-l LANG] [--mode MODE] [--desc TEXT]",
+                    "Add/update a model alias (backend auto-detected if omitted). Also supports ad-hoc -m org/model-name",
+                ),
+                ("asr remove ALIAS", "Remove a model alias from models.json"),
+            ],
+        ),
+        (
+            "Environment",
+            [
+                ("asr info", "Show Python, PyTorch, CUDA GPU, VRAM, and default mic"),
+                ("asr mics", "List microphone input devices and indices"),
+            ],
+        ),
+    ]
+
+    for title, rows in sections:
+        table = Table(title=title)
+        table.add_column("Command", style="cyan")
+        table.add_column("Description & Examples")
+        for cmd, desc in rows:
+            table.add_row(cmd, desc)
+        console.print(table)
+
+    srv_table = Table(title="HTTP & WebSocket Server (asr serve [--host H] [--port P] [--preload M] [--idle-unload MIN])")
+    srv_table.add_column("Endpoint", style="cyan", no_wrap=True)
+    srv_table.add_column("Description")
+    endpoints = [
+        ("GET /health", "Liveness check (default_model, loaded_model)"),
+        ("GET /v1/status", "Loaded model, CUDA VRAM (MB), idle seconds, active requests"),
+        ("GET /v1/models", "OpenAI-compatible list of configured models"),
+        ("POST /v1/models/load", "Load/switch model in memory (JSON: {\"model\": \"cohere-nano\"})"),
+        ("POST /v1/models/unload", "Unload active model and free VRAM"),
+        ("POST /v1/audio/transcriptions", "Multipart transcription (file, model, language, response_format)"),
+        ("WS /v1/audio/stream", "Live 16kHz mono PCM16 streaming + commit/reset frames"),
+        ("POST /v1/shutdown", "Gracefully stop the server"),
+    ]
+    for ep, desc in endpoints:
+        srv_table.add_row(ep, desc)
+    console.print(srv_table)
+    console.print(
+        "[dim]Note: pass --no-sync to uv run if you want to skip syncing, or --extra tinyasr / --extra whisper.[/dim]"
+    )
