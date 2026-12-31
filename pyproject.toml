@@ -27,6 +27,9 @@ dependencies = [
 whisper = [
     "faster-whisper>=1.1.0",
 ]
+tinyasr = [
+    "tinyasr-kit",
+]
 
 [project.scripts]
 asr = "asr_cli.cli:app"

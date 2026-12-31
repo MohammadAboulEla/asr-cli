@@ -109,7 +109,7 @@ def use(
 def add(
     alias: str = typer.Argument(..., help="Short alias name (e.g. whisper-ar)"),
     model_id: str = typer.Argument(..., help="Hugging Face repo ID or faster-whisper model name"),
-    backend: Optional[str] = typer.Option(None, "-b", "--backend", help="Backend: cohere, hf, faster-whisper (auto-detected if omitted)"),
+    backend: Optional[str] = typer.Option(None, "-b", "--backend", help="Backend: cohere, hf, faster-whisper, tinyasr (auto-detected if omitted)"),
     language: str = typer.Option("ar", "-l", "--language", help="Default language code"),
     mode: str = typer.Option("clean", "--mode", help="Transcript mode for Cohere models: clean or verbatim"),
     desc: str = typer.Option("", "--desc", help="Short description"),
@@ -162,7 +162,7 @@ def pull(
         raise typer.Exit(code=1) from exc
 
     console.print(f"[dim]Pulling {spec.name} ({spec.model_id})...[/dim]")
-    if spec.backend == "faster-whisper":
+    if spec.backend in {"faster-whisper", "tinyasr"}:
         reg.get_backend(spec.name)
         reg.unload_active()
         console.print(f"[green]Cached[/green] {spec.name} ({spec.model_id})")

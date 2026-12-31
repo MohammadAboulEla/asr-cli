@@ -12,6 +12,7 @@ from .backends import (
     FasterWhisperBackend,
     HFTransformersBackend,
     ModelSpec,
+    TinyASRBackend,
 )
 
 BACKEND_MAP: dict[str, type[ASRBackend]] = {
@@ -19,7 +20,17 @@ BACKEND_MAP: dict[str, type[ASRBackend]] = {
     "hf": HFTransformersBackend,
     "transformers": HFTransformersBackend,
     "faster-whisper": FasterWhisperBackend,
+    "tinyasr": TinyASRBackend,
 }
+
+
+def _detect_backend(model_id: str) -> str:
+    lower = model_id.lower()
+    if "cohere-transcribe" in lower:
+        return "cohere"
+    if "tinyasr" in lower:
+        return "tinyasr"
+    return "hf"
 
 
 def find_models_file() -> Path:
@@ -122,9 +133,7 @@ class ModelRegistry:
         transcript_mode: str = "clean",
         description: str = "",
     ) -> ModelSpec:
-        resolved_backend = backend or (
-            "cohere" if "cohere-transcribe" in model_id.lower() else "hf"
-        )
+        resolved_backend = backend or _detect_backend(model_id)
         if resolved_backend not in BACKEND_MAP:
             raise ValueError(
                 f"Unsupported backend '{resolved_backend}'. Supported: {', '.join(BACKEND_MAP)}"
@@ -199,7 +208,7 @@ class ModelRegistry:
             return self.specs[target]
         # Allow passing an ad-hoc Hugging Face repo ID (e.g. org/model-name).
         if "/" in target:
-            backend = "cohere" if "cohere-transcribe" in target.lower() else "hf"
+            backend = _detect_backend(target)
             return ModelSpec(
                 name=target,
                 backend=backend,

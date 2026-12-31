@@ -47,7 +47,7 @@ uv run asr add my-model org/model-name --language ar --desc "Custom Arabic ASR"
 uv run asr remove my-model
 ```
 
-Supported backends: `cohere`, `hf` (`transformers` pipeline), `faster-whisper` (`uv sync --extra whisper`).
+Supported backends: `cohere`, `hf` (`transformers` pipeline), `faster-whisper` (`uv sync --extra whisper`), `tinyasr` (`uv sync --extra tinyasr`).
 You can also pass any Hugging Face repo ID ad-hoc with `-m org/model-name`.
 
 ## HTTP & WebSocket Server

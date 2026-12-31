@@ -27,6 +27,12 @@
       "model_id": "large-v3-turbo",
       "language": "ar",
       "description": "Whisper large-v3-turbo via faster-whisper (install with: uv sync --extra whisper)"
+    },
+    "tinyasr": {
+      "backend": "tinyasr",
+      "model_id": "TelegramMessenger/TinyASR",
+      "language": "ar",
+      "description": "Telegram TinyASR (INT4 Zipformer, ~35MB/lang, CPU) - install with: uv sync --extra tinyasr"
     }
   }
 }
