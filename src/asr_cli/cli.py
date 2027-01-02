@@ -16,6 +16,7 @@ from rich.table import Table
 from .audio import DEFAULT_SAMPLE_RATE, list_input_devices, record_until_enter
 from .registry import ModelRegistry, get_cached_hf_repos
 from .streaming import LiveSession
+from .translate import TranslationError, TranslationResult, TranslationService
 
 # Ensure UTF-8 output on Windows consoles for Arabic text.
 if hasattr(sys.stdout, "reconfigure"):
@@ -27,8 +28,39 @@ app = typer.Typer(
     name="asr",
     help="Pluggable local ASR CLI and OpenAI-compatible server.",
     no_args_is_help=True,
+    rich_markup_mode="rich",
+    epilog=(
+        "[bold]Examples:[/bold]\n\n"
+        "  asr record                                  Record from mic and transcribe\n\n"
+        "  asr record -t en                            Record Arabic, output English\n\n"
+        "  asr record -t en --bilingual                Output both original and English\n\n"
+        "  asr dictate --live -t en -o output/draft.md Live dictation with translation on save\n\n"
+        "  asr transcribe sample.wav -t en             Transcribe a file and translate to English\n\n"
+        "  asr test-translate                          Benchmark free translation providers\n\n"
+        "  asr serve --preload cohere-nano             Start OpenAI-compatible HTTP/WS server\n\n"
+        "  asr help -v                                 Full commands, flags & server endpoints"
+    ),
 )
 console = Console()
+
+
+def _translate_text(
+    service: TranslationService,
+    text: str,
+    target_lang: str,
+    source_lang: str,
+    provider: str,
+) -> TranslationResult | None:
+    try:
+        return service.translate(
+            text,
+            target_lang=target_lang,
+            source_lang=source_lang,
+            provider=provider,
+        )
+    except (TranslationError, ValueError) as exc:
+        console.print(f"[yellow]Translation failed ({exc}); using original text.[/yellow]")
+        return None
 
 
 @app.command()
@@ -180,6 +212,9 @@ def transcribe(
     model: Optional[str] = typer.Option(None, "-m", "--model", help="Model alias or HF repo ID"),
     language: Optional[str] = typer.Option(None, "-l", "--language", help="Language code (e.g. ar, en, auto)"),
     mode: Optional[str] = typer.Option(None, "--mode", help="Transcript mode: clean or verbatim"),
+    translate: Optional[str] = typer.Option(None, "-t", "--translate", help="Translate output to target language code (e.g. en, fr)"),
+    translator: str = typer.Option("auto", "--translator", help="Translation provider: auto (google -> microsoft -> bing), google, microsoft, bing"),
+    bilingual: bool = typer.Option(False, "--bilingual", help="With -t/--translate, output both original and translated text"),
     as_json: bool = typer.Option(False, "--json", help="Print JSON output"),
 ) -> None:
     """Transcribe an audio file using the selected model."""
@@ -189,29 +224,47 @@ def transcribe(
     with console.status(f"Transcribing with {backend.spec.name}..."):
         res = backend.transcribe(audio_path, language=language, transcript_mode=mode)
 
+    tr_res: TranslationResult | None = None
+    if translate:
+        tr_service = TranslationService()
+        try:
+            with console.status(f"Translating to {translate}..."):
+                tr_res = _translate_text(tr_service, res.text, translate, res.language, translator)
+        finally:
+            tr_service.close()
+
     if as_json:
-        print(
-            json.dumps(
-                {
-                    "text": res.text,
-                    "model": res.model,
-                    "language": res.language,
-                    "duration_sec": round(res.duration_sec, 3),
-                    "elapsed_sec": round(res.elapsed_sec, 3),
-                    "rtf": round(res.rtf, 3),
-                    "device": res.device,
-                },
-                ensure_ascii=False,
-                indent=2,
-            )
-        )
+        payload: dict[str, object] = {
+            "text": tr_res.text if tr_res is not None else res.text,
+            "model": res.model,
+            "language": res.language,
+            "duration_sec": round(res.duration_sec, 3),
+            "elapsed_sec": round(res.elapsed_sec, 3),
+            "rtf": round(res.rtf, 3),
+            "device": res.device,
+        }
+        if tr_res is not None:
+            payload["original_text"] = res.text
+            payload["translated_to"] = tr_res.target_lang
+            payload["translator"] = tr_res.provider
+            payload["translate_elapsed_sec"] = round(tr_res.elapsed_sec, 3)
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
 
-    console.print(res.text)
-    console.print(
-        f"[dim]{res.model} | {res.device} | audio {res.duration_sec:.2f}s | "
-        f"elapsed {res.elapsed_sec:.2f}s | RTF {res.rtf:.2f}x[/dim]"
+    if tr_res is not None:
+        if bilingual:
+            console.print(f"[dim]{res.text}[/dim]")
+        console.print(tr_res.text)
+    else:
+        console.print(res.text)
+
+    meta = (
+        f"{res.model} | {res.device} | audio {res.duration_sec:.2f}s | "
+        f"elapsed {res.elapsed_sec:.2f}s | RTF {res.rtf:.2f}x"
     )
+    if tr_res is not None:
+        meta += f" | {tr_res.provider} {tr_res.elapsed_sec:.2f}s"
+    console.print(f"[dim]{meta}[/dim]")
 
 
 @app.command()
@@ -219,6 +272,9 @@ def record(
     model: Optional[str] = typer.Option(None, "-m", "--model", help="Model alias or HF repo ID"),
     language: Optional[str] = typer.Option(None, "-l", "--language", help="Language code (e.g. ar, en, auto)"),
     mode: Optional[str] = typer.Option(None, "--mode", help="Transcript mode: clean or verbatim"),
+    translate: Optional[str] = typer.Option(None, "-t", "--translate", help="Translate output to target language code (e.g. en, fr)"),
+    translator: str = typer.Option("auto", "--translator", help="Translation provider: auto (google -> microsoft -> bing), google, microsoft, bing"),
+    bilingual: bool = typer.Option(False, "--bilingual", help="With -t/--translate, output both original and translated text"),
     save_wav: Optional[Path] = typer.Option(None, "-o", "--save-wav", help="Optional path to keep the WAV file"),
     device: Optional[int] = typer.Option(None, "-d", "--device", help="Input mic index (see: asr mics)"),
 ) -> None:
@@ -235,11 +291,30 @@ def record(
     try:
         with console.status(f"Transcribing with {backend.spec.name}..."):
             res = backend.transcribe(wav_path, language=language, transcript_mode=mode)
-        console.print("\n" + res.text)
-        console.print(
-            f"[dim]{res.model} | {res.device} | audio {res.duration_sec:.2f}s | "
-            f"elapsed {res.elapsed_sec:.2f}s | RTF {res.rtf:.2f}x[/dim]"
+        tr_res: TranslationResult | None = None
+        if translate:
+            tr_service = TranslationService()
+            try:
+                with console.status(f"Translating to {translate}..."):
+                    tr_res = _translate_text(tr_service, res.text, translate, res.language, translator)
+            finally:
+                tr_service.close()
+
+        console.print()
+        if tr_res is not None:
+            if bilingual:
+                console.print(f"[dim]{res.text}[/dim]")
+            console.print(tr_res.text)
+        else:
+            console.print(res.text)
+
+        meta = (
+            f"{res.model} | {res.device} | audio {res.duration_sec:.2f}s | "
+            f"elapsed {res.elapsed_sec:.2f}s | RTF {res.rtf:.2f}x"
         )
+        if tr_res is not None:
+            meta += f" | {tr_res.provider} {tr_res.elapsed_sec:.2f}s"
+        console.print(f"[dim]{meta}[/dim]")
         if save_wav:
             console.print(f"[dim]Saved audio to {save_wav}[/dim]")
     finally:
@@ -252,6 +327,9 @@ def dictate(
     model: Optional[str] = typer.Option(None, "-m", "--model", help="Model alias or HF repo ID"),
     language: Optional[str] = typer.Option(None, "-l", "--language", help="Language code (e.g. ar, en, auto)"),
     mode: Optional[str] = typer.Option(None, "--mode", help="Transcript mode: clean or verbatim"),
+    translate: Optional[str] = typer.Option(None, "-t", "--translate", help="Translate finalized paragraphs to target language code (e.g. en, fr)"),
+    translator: str = typer.Option("auto", "--translator", help="Translation provider: auto (google -> microsoft -> bing), google, microsoft, bing"),
+    bilingual: bool = typer.Option(False, "--bilingual", help="With -t/--translate, output both original and translated text"),
     output_md: Optional[Path] = typer.Option(None, "-o", "--output", help="Write paragraphs to a Markdown file (overwrites by default)"),
     append: bool = typer.Option(False, "-a", "--append", help="Append to output file instead of overwriting"),
     device: Optional[int] = typer.Option(None, "-d", "--device", help="Input mic index (see: asr mics)"),
@@ -263,9 +341,11 @@ def dictate(
     console.print(f"[dim]Loading {model or reg.default_model}...[/dim]")
     backend = reg.get_backend(model)
 
+    tr_service = TranslationService() if translate else None
     mode_label = f"live every {interval}s" if live else "press-Enter"
+    tr_label = f", translate->{translate} ({translator})" if translate else ""
     console.print(
-        f"[bold green]Dictation ready[/bold green] ({backend.spec.name}, {mode_label}). "
+        f"[bold green]Dictation ready[/bold green] ({backend.spec.name}, {mode_label}{tr_label}). "
         "[bold]Enter[/bold] = save paragraph | [bold]r + Enter[/bold] = redo previous | "
         "[bold]q + Enter[/bold] / [bold]Ctrl+C[/bold] = quit."
     )
@@ -284,6 +364,28 @@ def dictate(
             fh.write(chunk)
         written_bytes.append(len(chunk))
 
+    def emit_paragraph(orig_text: str, source_lang: str, timing_note: str) -> None:
+        nonlocal paragraph_num
+        tr_res: TranslationResult | None = None
+        if tr_service is not None and translate:
+            with console.status(f"Translating to {translate}..."):
+                tr_res = _translate_text(tr_service, orig_text, translate, source_lang, translator)
+
+        if tr_res is not None:
+            if bilingual:
+                console.print(f"[dim]{orig_text}[/dim]")
+                console.print(tr_res.text)
+                append_paragraph(f"{orig_text}\n\n{tr_res.text}")
+            else:
+                console.print(tr_res.text)
+                append_paragraph(tr_res.text)
+            console.print(f"[dim]({timing_note} | {tr_res.provider} {tr_res.elapsed_sec:.2f}s)[/dim]")
+        else:
+            console.print(orig_text)
+            console.print(f"[dim]({timing_note})[/dim]")
+            append_paragraph(orig_text)
+        paragraph_num += 1
+
     def undo_last_paragraph() -> None:
         nonlocal paragraph_num
         if paragraph_num <= 1:
@@ -298,113 +400,197 @@ def dictate(
                     fh.truncate(max(0, size - n_bytes))
         console.print(f"[yellow]Removed Paragraph {paragraph_num}. Re-recording it now...[/yellow]")
 
-    if not live:
+    try:
+        if not live:
+            while True:
+                hint = "Enter = transcribe, r = redo last, q = quit" if paragraph_num > 1 else "Enter = transcribe, r = restart, q = quit"
+                console.print(f"\n[bold cyan][Paragraph {paragraph_num}][/bold cyan] Recording... ({hint})")
+                wav_path, action = record_until_enter(device=device)
+                if action == "quit":
+                    console.print("[dim]Dictation stopped.[/dim]")
+                    break
+                if action == "redo":
+                    undo_last_paragraph()
+                    continue
+                if wav_path is None:
+                    continue
+                try:
+                    with console.status("Transcribing..."):
+                        res = backend.transcribe(wav_path, language=language, transcript_mode=mode)
+                    if res.text:
+                        emit_paragraph(
+                            res.text,
+                            res.language,
+                            f"audio {res.duration_sec:.1f}s -> {res.elapsed_sec:.2f}s",
+                        )
+                    else:
+                        console.print("[dim](empty transcript, skipped)[/dim]")
+                finally:
+                    wav_path.unlink(missing_ok=True)
+            return
+
+        # Live rolling-buffer mode (shares LiveSession with WS /v1/audio/stream).
+        # Translation runs only on commit to avoid rate limits and preview lag.
+        import sounddevice as sd
+
+        session = LiveSession(backend=backend, language=language, transcript_mode=mode)
+        step = max(0.5, interval)
+
         while True:
-            hint = "Enter = transcribe, r = redo last, q = quit" if paragraph_num > 1 else "Enter = transcribe, r = restart, q = quit"
-            console.print(f"\n[bold cyan][Paragraph {paragraph_num}][/bold cyan] Recording... ({hint})")
-            wav_path, action = record_until_enter(device=device)
-            if action == "quit":
+            stop_event = threading.Event()
+            cmd_state = {"action": "save"}
+
+            def wait_enter(ev: threading.Event = stop_event, st: dict[str, str] = cmd_state) -> None:
+                try:
+                    cmd = input().strip().lower()
+                    if cmd in {"q", "quit", "exit"}:
+                        st["action"] = "quit"
+                    elif cmd in {"r", "redo", "retry"}:
+                        st["action"] = "redo"
+                except EOFError:
+                    st["action"] = "quit"
+                ev.set()
+
+            def audio_cb(indata, _frames, _time_info, _status) -> None:
+                session.push_float32(indata.copy())
+
+            waiter = threading.Thread(target=wait_enter, daemon=True)
+            waiter.start()
+
+            hint = "Enter = save, r = redo last, q = quit" if paragraph_num > 1 else "Enter = save, r = restart, q = quit"
+            try:
+                with (
+                    sd.InputStream(
+                        samplerate=DEFAULT_SAMPLE_RATE,
+                        channels=1,
+                        dtype="float32",
+                        device=device,
+                        callback=audio_cb,
+                    ),
+                    Live(
+                        Panel("[dim]Listening...[/dim]", title=f"Paragraph {paragraph_num} ({hint})"),
+                        console=console,
+                        refresh_per_second=4,
+                        transient=True,
+                    ) as live_view,
+                ):
+                    last_poll = time.monotonic()
+                    while not stop_event.is_set():
+                        now = time.monotonic()
+                        if now - last_poll >= step:
+                            last_poll = now
+                            text, changed = session.poll_partial()
+                            if changed and text:
+                                live_view.update(
+                                    Panel(text, title=f"Paragraph {paragraph_num} ({hint})")
+                                )
+                        time.sleep(0.05)
+            except KeyboardInterrupt:
+                session.reset()
+                console.print("\n[dim]Dictation stopped.[/dim]")
+                break
+
+            if cmd_state["action"] == "quit":
+                session.reset()
                 console.print("[dim]Dictation stopped.[/dim]")
                 break
-            if action == "redo":
+            if cmd_state["action"] == "redo":
+                session.reset()
                 undo_last_paragraph()
                 continue
-            if wav_path is None:
-                continue
-            try:
-                with console.status("Transcribing..."):
-                    res = backend.transcribe(wav_path, language=language, transcript_mode=mode)
-                if res.text:
-                    console.print(res.text)
-                    console.print(
-                        f"[dim](audio {res.duration_sec:.1f}s -> {res.elapsed_sec:.2f}s)[/dim]"
+
+            final_text, _dur, elapsed = session.commit()
+            if final_text:
+                console.print(f"\n[bold cyan][Paragraph {paragraph_num}][/bold cyan]")
+                emit_paragraph(
+                    final_text,
+                    language or backend.spec.language or "auto",
+                    f"finalized in {elapsed:.2f}s",
+                )
+            else:
+                console.print("[dim](empty transcript, skipped)[/dim]")
+    finally:
+        if tr_service is not None:
+            tr_service.close()
+
+
+@app.command("test-translate")
+def test_translate(
+    text: str = typer.Option(
+        "مرحباً، هذا اختبار لقياس سرعة وجودة خدمات الترجمة المجانية.",
+        "--text",
+        help="Sample text to translate",
+    ),
+    source: str = typer.Option("ar", "-s", "--source", help="Source language code"),
+    target: str = typer.Option("en", "-t", "--target", help="Target language code"),
+    runs: int = typer.Option(2, "-n", "--runs", min=1, max=10, help="Requests per provider (1st = cold, rest = warm avg)"),
+) -> None:
+    """Benchmark free translation providers (microsoft, google, bing) for speed and output."""
+    service = TranslationService()
+    table = Table(title=f"Translation Benchmark ({source} -> {target}, {runs} run(s) each)")
+    table.add_column("Provider", style="cyan", no_wrap=True)
+    table.add_column("Status", no_wrap=True)
+    table.add_column("Cold (ms)", justify="right", no_wrap=True)
+    if runs > 1:
+        table.add_column("Warm Avg (ms)", justify="right", no_wrap=True)
+    table.add_column("Translation")
+
+    rankings: list[tuple[float, str]] = []
+    try:
+        for prov_id in ("google", "microsoft", "bing"):
+            console.print(f"[dim]Testing {prov_id}...[/dim]")
+            timings_ms: list[float] = []
+            sample_out = ""
+            error_msg = ""
+            for _ in range(runs):
+                try:
+                    res = service.translate(
+                        text,
+                        target_lang=target,
+                        source_lang=source,
+                        provider=prov_id,
+                        bypass_cache=True,
                     )
-                    append_paragraph(res.text)
-                    paragraph_num += 1
-                else:
-                    console.print("[dim](empty transcript, skipped)[/dim]")
-            finally:
-                wav_path.unlink(missing_ok=True)
-        return
+                    timings_ms.append(res.elapsed_sec * 1000.0)
+                    sample_out = res.text
+                except TranslationError as exc:
+                    error_msg = str(exc)
+                    break
 
-    # Live rolling-buffer mode (shares LiveSession with WS /v1/audio/stream)
-    import sounddevice as sd
+            if error_msg or not timings_ms:
+                row = [prov_id, "[red]FAIL[/red]", "-"]
+                if runs > 1:
+                    row.append("-")
+                row.append(error_msg or "No output")
+                table.add_row(*row)
+                continue
 
-    session = LiveSession(backend=backend, language=language, transcript_mode=mode)
-    step = max(0.5, interval)
+            cold_ms = timings_ms[0]
+            warm_avg_ms = (
+                sum(timings_ms[1:]) / len(timings_ms[1:]) if len(timings_ms) > 1 else cold_ms
+            )
+            rankings.append((warm_avg_ms if runs > 1 else cold_ms, prov_id))
 
-    while True:
-        stop_event = threading.Event()
-        cmd_state = {"action": "save"}
+            row = [prov_id, "[green]OK[/green]", f"{cold_ms:.0f}"]
+            if runs > 1:
+                row.append(f"{warm_avg_ms:.0f}")
+            row.append(sample_out)
+            table.add_row(*row)
+    finally:
+        service.close()
 
-        def wait_enter(ev: threading.Event = stop_event, st: dict[str, str] = cmd_state) -> None:
-            try:
-                cmd = input().strip().lower()
-                if cmd in {"q", "quit", "exit"}:
-                    st["action"] = "quit"
-                elif cmd in {"r", "redo", "retry"}:
-                    st["action"] = "redo"
-            except EOFError:
-                st["action"] = "quit"
-            ev.set()
-
-        def audio_cb(indata, _frames, _time_info, _status) -> None:
-            session.push_float32(indata.copy())
-
-        waiter = threading.Thread(target=wait_enter, daemon=True)
-        waiter.start()
-
-        hint = "Enter = save, r = redo last, q = quit" if paragraph_num > 1 else "Enter = save, r = restart, q = quit"
-        try:
-            with (
-                sd.InputStream(
-                    samplerate=DEFAULT_SAMPLE_RATE,
-                    channels=1,
-                    dtype="float32",
-                    device=device,
-                    callback=audio_cb,
-                ),
-                Live(
-                    Panel("[dim]Listening...[/dim]", title=f"Paragraph {paragraph_num} ({hint})"),
-                    console=console,
-                    refresh_per_second=4,
-                    transient=True,
-                ) as live_view,
-            ):
-                last_poll = time.monotonic()
-                while not stop_event.is_set():
-                    now = time.monotonic()
-                    if now - last_poll >= step:
-                        last_poll = now
-                        text, changed = session.poll_partial()
-                        if changed and text:
-                            live_view.update(
-                                Panel(text, title=f"Paragraph {paragraph_num} ({hint})")
-                            )
-                    time.sleep(0.05)
-        except KeyboardInterrupt:
-            session.reset()
-            console.print("\n[dim]Dictation stopped.[/dim]")
-            break
-
-        if cmd_state["action"] == "quit":
-            session.reset()
-            console.print("[dim]Dictation stopped.[/dim]")
-            break
-        if cmd_state["action"] == "redo":
-            session.reset()
-            undo_last_paragraph()
-            continue
-
-        final_text, dur, elapsed = session.commit()
-        if final_text:
-            console.print(f"\n[bold cyan][Paragraph {paragraph_num}][/bold cyan]")
-            console.print(final_text)
-            console.print(f"[dim](finalized in {elapsed:.2f}s)[/dim]")
-            append_paragraph(final_text)
-            paragraph_num += 1
-        else:
-            console.print("[dim](empty transcript, skipped)[/dim]")
+    console.print(table)
+    if rankings:
+        rankings.sort()
+        best_ms, best_id = rankings[0]
+        metric = "warm avg" if runs > 1 else "cold"
+        console.print(
+            f"[bold green]Fastest:[/bold green] [cyan]{best_id}[/cyan] ({best_ms:.0f} ms {metric}). "
+            f"Use [dim]-t {target} --translator {best_id}[/dim]"
+        )
+    else:
+        console.print("[red]No translation providers succeeded.[/red]")
+        raise typer.Exit(code=1)
 
 
 @app.command()
@@ -497,6 +683,8 @@ def help_cmd(
             ("asr dictate --live -o output/draft.md", "Live streaming dictation while speaking"),
             ("asr transcribe sample.wav", "Transcribe an audio file with default model"),
             ("asr transcribe sample.wav -m tinyasr", "Transcribe using a specific model (e.g. tinyasr)"),
+            ("asr transcribe sample.wav -t en", "Transcribe and translate output to English"),
+            ("asr test-translate", "Benchmark free translation providers (speed & output)"),
             ("asr use <model>", "Set the default model in models.json"),
             ("asr serve --preload cohere-nano", "Start OpenAI-compatible HTTP/WebSocket server"),
         ]
@@ -512,21 +700,25 @@ def help_cmd(
             "Recording & Dictation",
             [
                 (
-                    "asr record [-m MODEL] [-l LANG] [--mode clean|verbatim] [-o WAV] [-d IDX]",
-                    "Record from mic until Enter, then transcribe. Example: asr record -m tinyasr -o clip.wav",
+                    "asr record [-m MODEL] [-l LANG] [--mode clean|verbatim] [-t LANG] [--translator P] [--bilingual] [-o WAV] [-d IDX]",
+                    "Record from mic until Enter, then transcribe (optionally translate). Example: asr record -t en --bilingual",
                 ),
                 (
-                    "asr dictate [-o FILE] [-a] [--live] [--interval SEC] [-m MODEL] [-l LANG] [--mode MODE] [-d IDX]",
-                    "Paragraph dictation (overwrites -o unless -a/--append). Keys: Enter=save, r=redo last, q=quit. Example: asr dictate --live --interval 1.5 -o output/draft.md",
+                    "asr dictate [-o FILE] [-a] [--live] [--interval SEC] [-m MODEL] [-l LANG] [--mode MODE] [-t LANG] [--translator P] [--bilingual] [-d IDX]",
+                    "Paragraph dictation (overwrites -o unless -a/--append). Keys: Enter=save, r=redo last, q=quit. Example: asr dictate --live -t en -o output/draft.md",
                 ),
             ],
         ),
         (
-            "Transcription & Benchmarking",
+            "Transcription, Translation & Benchmarking",
             [
                 (
-                    "asr transcribe FILE [-m MODEL] [-l LANG] [--mode MODE] [--json]",
-                    "Transcribe an audio file. Example: asr transcribe test.wav -m tinyasr --json",
+                    "asr transcribe FILE [-m MODEL] [-l LANG] [--mode MODE] [-t LANG] [--translator P] [--bilingual] [--json]",
+                    "Transcribe an audio file. Example: asr transcribe test.wav -t en --bilingual --json",
+                ),
+                (
+                    "asr test-translate [--text TXT] [-s ar] [-t en] [-n 2]",
+                    "Benchmark free translation providers (default auto: google -> microsoft -> bing) for cold/warm latency",
                 ),
                 (
                     "asr bench FILE -m M1,M2,... [-l LANG]",
@@ -573,8 +765,9 @@ def help_cmd(
         ("GET /v1/models", "OpenAI-compatible list of configured models"),
         ("POST /v1/models/load", "Load/switch model in memory (JSON: {\"model\": \"cohere-nano\"})"),
         ("POST /v1/models/unload", "Unload active model and free VRAM"),
-        ("POST /v1/audio/transcriptions", "Multipart transcription (file, model, language, response_format)"),
-        ("WS /v1/audio/stream", "Live 16kHz mono PCM16 streaming + commit/reset frames"),
+        ("POST /v1/audio/transcriptions", "Multipart transcription (file, model, language, response_format, translate_to, translator)"),
+        ("POST /v1/audio/translations", "OpenAI-compatible audio translation (defaults target_language=en, translator=auto)"),
+        ("WS /v1/audio/stream", "Live 16kHz mono PCM16 streaming (optional translate_to, translator; translates on commit)"),
         ("POST /v1/shutdown", "Gracefully stop the server"),
     ]
     for ep, desc in endpoints:

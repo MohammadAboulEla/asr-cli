@@ -17,6 +17,7 @@ from pydantic import BaseModel
 
 from .registry import ModelRegistry
 from .streaming import LiveSession
+from .translate import TranslationError, TranslationService
 
 
 class ModelLoadRequest(BaseModel):
@@ -29,6 +30,7 @@ def create_app(
     on_shutdown: Callable[[], None] | None = None,
 ) -> FastAPI:
     reg = registry or ModelRegistry()
+    translator_service = TranslationService()
     active_requests = 0
 
     @asynccontextmanager
@@ -52,6 +54,7 @@ def create_app(
         finally:
             if watchdog_task is not None:
                 watchdog_task.cancel()
+            translator_service.close()
             await asyncio.to_thread(reg.unload_active)
 
     app = FastAPI(
@@ -128,13 +131,14 @@ def create_app(
         loop.call_later(0.2, _trigger_shutdown)
         return {"status": "shutting_down"}
 
-    @app.post("/v1/audio/transcriptions")
-    async def transcribe(
-        file: Annotated[UploadFile, File(...)],
-        model: Annotated[str | None, Form()] = None,
-        language: Annotated[str | None, Form()] = None,
-        response_format: Annotated[str, Form()] = "json",
-        transcript_mode: Annotated[str | None, Form()] = None,
+    async def _run_transcription(
+        file: UploadFile,
+        model: str | None,
+        language: str | None,
+        response_format: str,
+        transcript_mode: str | None,
+        translate_to: str | None,
+        translator: str,
     ):
         nonlocal active_requests
         suffix = Path(file.filename or "audio.wav").suffix or ".wav"
@@ -158,6 +162,22 @@ def create_app(
                 transcript_mode=transcript_mode,
             )
             reg.touch()
+
+            tr_result = None
+            tr_error: str | None = None
+            if translate_to:
+                try:
+                    tr_result = await asyncio.to_thread(
+                        translator_service.translate,
+                        result.text,
+                        target_lang=translate_to,
+                        source_lang=result.language,
+                        provider=translator,
+                    )
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc)) from exc
+                except TranslationError as exc:
+                    tr_error = str(exc)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except HTTPException:
@@ -169,11 +189,12 @@ def create_app(
             if tmp_path is not None and tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
 
+        out_text = tr_result.text if tr_result is not None else result.text
         if response_format == "text":
-            return PlainTextResponse(result.text)
+            return PlainTextResponse(out_text)
         if response_format == "verbose_json":
-            return {
-                "text": result.text,
+            payload: dict[str, object] = {
+                "text": out_text,
                 "model": result.model,
                 "language": result.language,
                 "duration": round(result.duration_sec, 3),
@@ -181,7 +202,63 @@ def create_app(
                 "rtf": round(result.rtf, 3),
                 "device": result.device,
             }
-        return {"text": result.text}
+            if tr_result is not None:
+                payload["original_text"] = result.text
+                payload["translated_to"] = tr_result.target_lang
+                payload["translator"] = tr_result.provider
+                payload["translate_elapsed"] = round(tr_result.elapsed_sec, 3)
+            elif tr_error is not None:
+                payload["translation_error"] = tr_error
+            return payload
+
+        payload = {"text": out_text}
+        if tr_result is not None:
+            payload["original_text"] = result.text
+            payload["translated_to"] = tr_result.target_lang
+            payload["translator"] = tr_result.provider
+        elif tr_error is not None:
+            payload["translation_error"] = tr_error
+        return payload
+
+    @app.post("/v1/audio/transcriptions")
+    async def transcribe(
+        file: Annotated[UploadFile, File(...)],
+        model: Annotated[str | None, Form()] = None,
+        language: Annotated[str | None, Form()] = None,
+        response_format: Annotated[str, Form()] = "json",
+        transcript_mode: Annotated[str | None, Form()] = None,
+        translate_to: Annotated[str | None, Form()] = None,
+        translator: Annotated[str, Form()] = "auto",
+    ):
+        return await _run_transcription(
+            file=file,
+            model=model,
+            language=language,
+            response_format=response_format,
+            transcript_mode=transcript_mode,
+            translate_to=translate_to,
+            translator=translator,
+        )
+
+    @app.post("/v1/audio/translations")
+    async def translations(
+        file: Annotated[UploadFile, File(...)],
+        model: Annotated[str | None, Form()] = None,
+        language: Annotated[str | None, Form()] = None,
+        response_format: Annotated[str, Form()] = "json",
+        transcript_mode: Annotated[str | None, Form()] = None,
+        target_language: Annotated[str, Form()] = "en",
+        translator: Annotated[str, Form()] = "auto",
+    ):
+        return await _run_transcription(
+            file=file,
+            model=model,
+            language=language,
+            response_format=response_format,
+            transcript_mode=transcript_mode,
+            translate_to=target_language,
+            translator=translator,
+        )
 
     @app.websocket("/v1/audio/stream")
     async def audio_stream(
@@ -190,6 +267,8 @@ def create_app(
         language: str | None = None,
         transcript_mode: str | None = None,
         interval: float = 1.5,
+        translate_to: str | None = None,
+        translator: str = "auto",
     ) -> None:
         """Live streaming ASR over WebSocket.
 
@@ -247,14 +326,29 @@ def create_app(
                         if action == "commit":
                             final_text, dur, elapsed = await asyncio.to_thread(session.commit)
                             reg.touch()
-                            await ws.send_json(
-                                {
-                                    "type": "final",
-                                    "text": final_text,
-                                    "duration": round(dur, 2),
-                                    "elapsed": round(elapsed, 2),
-                                }
-                            )
+                            frame: dict[str, object] = {
+                                "type": "final",
+                                "text": final_text,
+                                "duration": round(dur, 2),
+                                "elapsed": round(elapsed, 2),
+                            }
+                            if translate_to and final_text:
+                                try:
+                                    tr_res = await asyncio.to_thread(
+                                        translator_service.translate,
+                                        final_text,
+                                        target_lang=translate_to,
+                                        source_lang=language or backend.spec.language or "auto",
+                                        provider=translator,
+                                    )
+                                    frame["original_text"] = final_text
+                                    frame["text"] = tr_res.text
+                                    frame["translated_to"] = tr_res.target_lang
+                                    frame["translator"] = tr_res.provider
+                                    frame["translate_elapsed"] = round(tr_res.elapsed_sec, 3)
+                                except (TranslationError, ValueError) as exc:
+                                    frame["translation_error"] = str(exc)
+                            await ws.send_json(frame)
                         elif action == "reset":
                             session.reset()
                             reg.touch()

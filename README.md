@@ -31,6 +31,29 @@ uv run asr transcribe sample.wav
 uv run asr bench sample.wav -m cohere-nano,cohere-arabic
 ```
 
+## Translation (Free, No API Key)
+
+Add `-t / --translate <lang>` to `transcribe`, `record`, or `dictate` to translate the transcript after recognition (no API key needed):
+
+- `-t / --translate <lang>`: Outputs **only** the translated text by default.
+- `--bilingual`: Outputs **both** original and translated text. In `dictate -o`, both are saved as one paragraph so `r` (redo) removes both cleanly.
+- `--translator <provider>`: `auto` (default, tries `google` -> `microsoft` -> `bing`), or explicitly `google`, `microsoft`, or `bing`.
+- In `dictate --live`, live previews stay in the source language to avoid rate limits and lag; translation runs once when you press `Enter` to commit a paragraph.
+
+```powershell
+# Transcribe an Arabic file and output English only
+uv run asr transcribe sample.wav -t en
+
+# Record from mic and print both original Arabic and English
+uv run asr record -t en --bilingual
+
+# Live dictation saving translated English paragraphs to Markdown
+uv run asr dictate --live -t en -o output/draft.md
+
+# Benchmark free translation providers (cold & warm latency)
+uv run asr test-translate
+```
+
 ## Managing Models
 
 ```powershell
@@ -68,6 +91,7 @@ uv run asr serve --port 8787 --preload cohere-nano --idle-unload 10
 | `GET` | `/v1/models` | OpenAI-compatible list of configured models |
 | `POST` | `/v1/models/load` | Load/switch model into VRAM (`{"model": "cohere-nano"}`; omit for default) |
 | `POST` | `/v1/models/unload` | Unload active model and free VRAM |
-| `POST` | `/v1/audio/transcriptions` | OpenAI-compatible multipart transcription (`file`, `model`, `language`, `response_format`) |
-| `WS` | `/v1/audio/stream` | Live streaming: send 16kHz mono PCM16 bytes + `{"type":"commit"}`/`{"type":"reset"}`; receive `ready`, `partial`, `final` JSON frames |
+| `POST` | `/v1/audio/transcriptions` | OpenAI-compatible multipart transcription (`file`, `model`, `language`, `response_format`, optional `translate_to`, `translator`) |
+| `POST` | `/v1/audio/translations` | OpenAI-compatible audio translation (`target_language` default `en`, `translator` default `auto`) |
+| `WS` | `/v1/audio/stream` | Live streaming: send 16kHz mono PCM16 bytes + `{"type":"commit"}`/`{"type":"reset"}`; optional `translate_to`, `translator` query params (translates on `commit`) |
 | `POST` | `/v1/shutdown` | Gracefully stop the server |
