@@ -13,7 +13,13 @@ from rich.live import Live
 from rich.panel import Panel
 from rich.table import Table
 
-from .audio import DEFAULT_SAMPLE_RATE, list_input_devices, record_until_enter
+from .audio import (
+    DEFAULT_SAMPLE_RATE,
+    LoopbackStream,
+    list_input_devices,
+    list_loopback_devices,
+    record_until_enter,
+)
 from .registry import ModelRegistry, get_cached_hf_repos
 from .streaming import LiveSession
 from .translate import TranslationError, TranslationResult, TranslationService
@@ -34,6 +40,8 @@ app = typer.Typer(
         "  asr record                                  Record from mic and transcribe\n\n"
         "  asr record -t en                            Record Arabic, output English\n\n"
         "  asr record -t en --bilingual                Output both original and English\n\n"
+        "  asr record --loopback                       Capture system audio (e.g. YouTube)\n\n"
+        "  asr dictate --live --loopback -t en -o output/notes.md  Live YouTube notes\n\n"
         "  asr dictate --live -t en -o output/draft.md Live dictation with translation on save\n\n"
         "  asr transcribe sample.wav -t en             Transcribe a file and translate to English\n\n"
         "  asr test-translate                          Benchmark free translation providers\n\n"
@@ -92,7 +100,7 @@ def info() -> None:
 
 @app.command()
 def mics() -> None:
-    """List available microphone input devices and their indices."""
+    """List available microphone input devices and WASAPI loopback output devices."""
     table = Table(title="Audio Input Devices")
     table.add_column("Index", style="cyan")
     table.add_column("Default")
@@ -100,6 +108,16 @@ def mics() -> None:
     for idx, name, is_default in list_input_devices():
         table.add_row(str(idx), "*" if is_default else "", name)
     console.print(table)
+
+    lb_devices = list_loopback_devices()
+    if lb_devices:
+        lb_table = Table(title="System Audio Loopback Devices (--loopback)")
+        lb_table.add_column("Index", style="cyan")
+        lb_table.add_column("Default")
+        lb_table.add_column("Name")
+        for idx, name, is_default in lb_devices:
+            lb_table.add_row(str(idx), "*" if is_default else "", name)
+        console.print(lb_table)
 
 
 @app.command()
@@ -276,15 +294,22 @@ def record(
     translator: str = typer.Option("auto", "--translator", help="Translation provider: auto (google -> microsoft -> bing), google, microsoft, bing"),
     bilingual: bool = typer.Option(False, "--bilingual", help="With -t/--translate, output both original and translated text"),
     save_wav: Optional[Path] = typer.Option(None, "-o", "--save-wav", help="Optional path to keep the WAV file"),
-    device: Optional[int] = typer.Option(None, "-d", "--device", help="Input mic index (see: asr mics)"),
+    device: Optional[int] = typer.Option(None, "-d", "--device", help="Input mic index (or loopback index with --loopback; see: asr mics)"),
+    loopback: bool = typer.Option(False, "--loopback", help="Capture system audio (e.g. YouTube/speakers) via Windows WASAPI loopback"),
 ) -> None:
-    """Record from microphone until Enter, then transcribe."""
+    """Record from microphone (or system audio with --loopback) until Enter, then transcribe."""
     reg = ModelRegistry()
     console.print(f"[dim]Loading {model or reg.default_model}...[/dim]")
     backend = reg.get_backend(model)
 
-    console.print("[bold green]Recording...[/bold green] Speak now and press [bold]Enter[/bold] to stop.")
-    wav_path, action = record_until_enter(output_path=save_wav, device=device)
+    if loopback:
+        console.print(
+            "[bold green]Recording system audio (loopback)...[/bold green] "
+            "Press [bold]Enter[/bold] to stop."
+        )
+    else:
+        console.print("[bold green]Recording...[/bold green] Speak now and press [bold]Enter[/bold] to stop.")
+    wav_path, action = record_until_enter(output_path=save_wav, device=device, loopback=loopback)
     if action != "save" or wav_path is None:
         console.print("[dim]Cancelled.[/dim]")
         return
@@ -332,7 +357,8 @@ def dictate(
     bilingual: bool = typer.Option(False, "--bilingual", help="With -t/--translate, output both original and translated text"),
     output_md: Optional[Path] = typer.Option(None, "-o", "--output", help="Write paragraphs to a Markdown file (overwrites by default)"),
     append: bool = typer.Option(False, "-a", "--append", help="Append to output file instead of overwriting"),
-    device: Optional[int] = typer.Option(None, "-d", "--device", help="Input mic index (see: asr mics)"),
+    device: Optional[int] = typer.Option(None, "-d", "--device", help="Input mic index (or loopback index with --loopback; see: asr mics)"),
+    loopback: bool = typer.Option(False, "--loopback", help="Capture system audio (e.g. YouTube/speakers) via Windows WASAPI loopback"),
     live: bool = typer.Option(False, "--live", help="Show live rolling transcription while speaking"),
     interval: float = typer.Option(1.5, "--interval", help="Seconds between live preview updates (with --live)"),
 ) -> None:
@@ -405,7 +431,7 @@ def dictate(
             while True:
                 hint = "Enter = transcribe, r = redo last, q = quit" if paragraph_num > 1 else "Enter = transcribe, r = restart, q = quit"
                 console.print(f"\n[bold cyan][Paragraph {paragraph_num}][/bold cyan] Recording... ({hint})")
-                wav_path, action = record_until_enter(device=device)
+                wav_path, action = record_until_enter(device=device, loopback=loopback)
                 if action == "quit":
                     console.print("[dim]Dictation stopped.[/dim]")
                     break
@@ -430,11 +456,22 @@ def dictate(
             return
 
         # Live rolling-buffer mode (shares LiveSession with WS /v1/audio/stream).
-        # Translation runs only on commit to avoid rate limits and preview lag.
         import sounddevice as sd
 
         session = LiveSession(backend=backend, language=language, transcript_mode=mode)
         step = max(0.5, interval)
+
+        def finalize_and_emit() -> bool:
+            final_text, _dur, elapsed = session.commit()
+            if final_text:
+                console.print(f"\n[bold cyan][Paragraph {paragraph_num}][/bold cyan]")
+                emit_paragraph(
+                    final_text,
+                    language or backend.spec.language or "auto",
+                    f"finalized in {elapsed:.2f}s",
+                )
+                return True
+            return False
 
         while True:
             stop_event = threading.Event()
@@ -459,14 +496,23 @@ def dictate(
 
             hint = "Enter = save, r = redo last, q = quit" if paragraph_num > 1 else "Enter = save, r = restart, q = quit"
             try:
-                with (
-                    sd.InputStream(
+                stream_ctx = (
+                    LoopbackStream(
+                        callback=session.push_float32,
+                        device=device,
+                        target_rate=DEFAULT_SAMPLE_RATE,
+                    )
+                    if loopback
+                    else sd.InputStream(
                         samplerate=DEFAULT_SAMPLE_RATE,
                         channels=1,
                         dtype="float32",
                         device=device,
                         callback=audio_cb,
-                    ),
+                    )
+                )
+                with (
+                    stream_ctx,
                     Live(
                         Panel("[dim]Listening...[/dim]", title=f"Paragraph {paragraph_num} ({hint})"),
                         console=console,
@@ -481,17 +527,35 @@ def dictate(
                             last_poll = now
                             text, changed = session.poll_partial()
                             if changed and text:
+                                display_text = text
+                                if tr_service is not None and translate:
+                                    try:
+                                        preview_tr = tr_service.translate(
+                                            text,
+                                            target_lang=translate,
+                                            source_lang=language or backend.spec.language or "auto",
+                                            provider=translator,
+                                        )
+                                        if bilingual:
+                                            display_text = f"[dim]{text}[/dim]\n\n{preview_tr.text}"
+                                        else:
+                                            display_text = preview_tr.text
+                                    except (TranslationError, ValueError):
+                                        pass
                                 live_view.update(
-                                    Panel(text, title=f"Paragraph {paragraph_num} ({hint})")
+                                    Panel(display_text, title=f"Paragraph {paragraph_num} ({hint})")
                                 )
                         time.sleep(0.05)
             except KeyboardInterrupt:
-                session.reset()
+                try:
+                    finalize_and_emit()
+                except KeyboardInterrupt:
+                    pass
                 console.print("\n[dim]Dictation stopped.[/dim]")
                 break
 
             if cmd_state["action"] == "quit":
-                session.reset()
+                finalize_and_emit()
                 console.print("[dim]Dictation stopped.[/dim]")
                 break
             if cmd_state["action"] == "redo":
@@ -499,15 +563,7 @@ def dictate(
                 undo_last_paragraph()
                 continue
 
-            final_text, _dur, elapsed = session.commit()
-            if final_text:
-                console.print(f"\n[bold cyan][Paragraph {paragraph_num}][/bold cyan]")
-                emit_paragraph(
-                    final_text,
-                    language or backend.spec.language or "auto",
-                    f"finalized in {elapsed:.2f}s",
-                )
-            else:
+            if not finalize_and_emit():
                 console.print("[dim](empty transcript, skipped)[/dim]")
     finally:
         if tr_service is not None:
@@ -679,6 +735,7 @@ def help_cmd(
             ("asr info", "Check Python, PyTorch, CUDA GPU, and default mic"),
             ("asr models", "List configured models and cache status"),
             ("asr record", "Record from mic (Enter to stop) and transcribe"),
+            ("asr record --loopback", "Capture system audio (e.g. YouTube) and transcribe"),
             ("asr dictate -o output/draft.md", "Paragraph-by-paragraph dictation to Markdown"),
             ("asr dictate --live -o output/draft.md", "Live streaming dictation while speaking"),
             ("asr transcribe sample.wav", "Transcribe an audio file with default model"),
@@ -700,12 +757,12 @@ def help_cmd(
             "Recording & Dictation",
             [
                 (
-                    "asr record [-m MODEL] [-l LANG] [--mode clean|verbatim] [-t LANG] [--translator P] [--bilingual] [-o WAV] [-d IDX]",
-                    "Record from mic until Enter, then transcribe (optionally translate). Example: asr record -t en --bilingual",
+                    "asr record [-m MODEL] [-l LANG] [--mode clean|verbatim] [-t LANG] [--translator P] [--bilingual] [--loopback] [-o WAV] [-d IDX]",
+                    "Record from mic or system audio (--loopback) until Enter, then transcribe. Example: asr record --loopback -t en",
                 ),
                 (
-                    "asr dictate [-o FILE] [-a] [--live] [--interval SEC] [-m MODEL] [-l LANG] [--mode MODE] [-t LANG] [--translator P] [--bilingual] [-d IDX]",
-                    "Paragraph dictation (overwrites -o unless -a/--append). Keys: Enter=save, r=redo last, q=quit. Example: asr dictate --live -t en -o output/draft.md",
+                    "asr dictate [-o FILE] [-a] [--live] [--interval SEC] [--loopback] [-m MODEL] [-l LANG] [--mode MODE] [-t LANG] [--translator P] [--bilingual] [-d IDX]",
+                    "Paragraph dictation (overwrites -o unless -a/--append). Keys: Enter=save, r=redo last, q=quit. Example: asr dictate --live --loopback -t en -o output/notes.md",
                 ),
             ],
         ),

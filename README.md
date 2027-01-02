@@ -17,6 +17,12 @@ uv run asr models
 # Record from mic (press Enter to stop) and transcribe
 uv run asr record
 
+# Capture system audio (e.g. YouTube/speakers) via Windows WASAPI loopback
+uv run asr record --loopback
+
+# Live YouTube transcription + English translation saved to Markdown
+uv run asr dictate --live --loopback -t en -o output/youtube_notes.md
+
 # Paragraph-by-paragraph dictation (Enter = save, r = redo last, q = quit)
 # Overwrites output file by default; pass -a / --append to append
 uv run asr dictate -o output/draft.md

@@ -22,6 +22,7 @@ dependencies = [
     "numpy>=2.0.0",
     "librosa>=0.10.2",
     "requests>=2.31.0",
+    "pyaudiowpatch>=0.2.12.6 ; sys_platform == 'win32'",
 ]
 
 [project.optional-dependencies]
